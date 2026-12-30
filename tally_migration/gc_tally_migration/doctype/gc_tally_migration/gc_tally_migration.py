@@ -1261,6 +1261,286 @@ class GCTallyMigration(Document):
 
 		return report
 
+	# ── Reconciliation ──────────────────────────────────────────────────────────
+
+	@frappe.whitelist()
+	def run_reconciliation(self):
+		"""
+		Compare a Tally Trial Balance XML against ERPNext GL entries.
+
+		Matching strategy
+		-----------------
+		1. Customer/supplier ledgers in Tally → aggregated into Debtors/Creditors
+		   (individual party balances in Tally never have a 1:1 ERPNext account)
+		2. All other Tally ledgers → try  ``{tally_name} - {abbr}``  (exact),
+		   then case-insensitive.
+		3. ERPNext accounts not matched in Tally → reported as "no_tally".
+
+		Returns
+		-------
+		{
+		  "rows": [...],        # list of comparison dicts (sorted worst→best)
+		  "summary": {...},     # counts per status category
+		  "period": {...},      # from/to dates used for ERPNext GL pull
+		}
+		"""
+		if not self.tally_trial_balance:
+			frappe.throw(_("Upload a Tally Trial Balance XML first."))
+
+		company = self.erpnext_company
+		abbr    = frappe.db.get_value("Company", company, "abbr") or ""
+
+		# ── 1. Parse Tally Trial Balance ─────────────────────────────────────
+		tally_ledgers = self._parse_tally_trial_balance()
+		if not tally_ledgers:
+			frappe.throw(
+				_("Could not read any ledger balances from the uploaded XML. "
+				  "Make sure you exported Trial Balance (not Day Book) from TallyPrime, "
+				  "with format XML / UTF-16.")
+			)
+
+		# ── 2. ERPNext GL balances (whole lifetime — matches the trial balance) ─
+		period = frappe.db.sql("""
+			SELECT MIN(posting_date) AS from_date, MAX(posting_date) AS to_date
+			FROM `tabGL Entry`
+			WHERE company = %s AND is_cancelled = 0
+		""", company, as_dict=True)[0]
+
+		erp_balances = {}   # account_name → net_dr (positive=Dr, negative=Cr)
+		for r in frappe.db.sql("""
+			SELECT account, ROUND(SUM(debit - credit), 2) AS net_dr
+			FROM `tabGL Entry`
+			WHERE company = %s AND is_cancelled = 0
+			GROUP BY account
+			HAVING ABS(net_dr) > 0.001
+		""", company, as_dict=True):
+			erp_balances[r.account] = float(r.net_dr)
+
+		# ── 3. Party lookup sets (customers + suppliers) ─────────────────────
+		all_customers = set(frappe.get_all("Customer", pluck="name"))
+		all_suppliers = set(frappe.get_all("Supplier", pluck="name"))
+
+		debtors_acct   = encode_company_abbr(self.tally_debtors_account,   company)
+		creditors_acct = encode_company_abbr(self.tally_creditors_account, company)
+
+		# ERPNext case-insensitive name map
+		erp_lower = {k.lower(): k for k in erp_balances}
+
+		# ── 4. Walk Tally ledgers → build comparison rows ─────────────────────
+		rows               = []
+		party_tally_dr     = {debtors_acct: 0.0, creditors_acct: 0.0}
+		matched_erp_names  = set()
+
+		for tally_name, tally_bal in tally_ledgers.items():
+			# Party ledger → aggregate into Debtors / Creditors
+			if tally_name in all_customers:
+				party_tally_dr[debtors_acct] = round(
+					party_tally_dr[debtors_acct] + tally_bal, 2)
+				continue
+			if tally_name in all_suppliers:
+				party_tally_dr[creditors_acct] = round(
+					party_tally_dr[creditors_acct] + tally_bal, 2)
+				continue
+			# Skip the group-level Debtors/Creditors row (already aggregated above)
+			if tally_name in (self.tally_debtors_account, self.tally_creditors_account):
+				continue
+
+			# Regular account → try to match in ERPNext
+			erp_name   = encode_company_abbr(tally_name, company)
+			erp_bal    = erp_balances.get(erp_name)
+			match_type = "exact"
+
+			if erp_bal is None:
+				ci_match = erp_lower.get(erp_name.lower())
+				if ci_match:
+					erp_bal    = erp_balances[ci_match]
+					erp_name   = ci_match
+					match_type = "case"
+				else:
+					erp_name   = None
+					erp_bal    = None
+					match_type = "unmatched"
+
+			if erp_name:
+				matched_erp_names.add(erp_name)
+
+			diff   = round(tally_bal - (erp_bal or 0.0), 2)
+			status = self._reconcile_status(tally_bal, erp_bal, diff)
+
+			rows.append({
+				"tally_name":    tally_name,
+				"tally_balance": tally_bal,
+				"erp_account":   erp_name,
+				"erp_balance":   erp_bal,
+				"difference":    diff,
+				"status":        status,
+				"match_type":    match_type,
+			})
+
+		# ── 5. Party aggregate rows ───────────────────────────────────────────
+		for acct, t_label in (
+			(debtors_acct,   self.tally_debtors_account),
+			(creditors_acct, self.tally_creditors_account),
+		):
+			tally_agg = party_tally_dr[acct]
+			erp_bal   = erp_balances.get(acct, 0.0)
+			diff      = round(tally_agg - erp_bal, 2)
+			matched_erp_names.add(acct)
+			rows.append({
+				"tally_name":    t_label + " (all parties)",
+				"tally_balance": tally_agg,
+				"erp_account":   acct,
+				"erp_balance":   erp_bal,
+				"difference":    diff,
+				"status":        self._reconcile_status(tally_agg, erp_bal, diff),
+				"match_type":    "party_aggregate",
+			})
+
+		# ── 6. ERPNext accounts with no Tally counterpart ────────────────────
+		for erp_acct, erp_bal in erp_balances.items():
+			if erp_acct in matched_erp_names:
+				continue
+			if abs(erp_bal) < 0.01:
+				continue
+			# Skip party-side accounts (Debtors/Creditors already handled)
+			acct_info = frappe.db.get_value(
+				"Account", erp_acct, ["account_type", "is_group"], as_dict=True
+			) or {}
+			if acct_info.get("account_type") in ("Receivable", "Payable"):
+				continue
+			rows.append({
+				"tally_name":    None,
+				"tally_balance": None,
+				"erp_account":   erp_acct,
+				"erp_balance":   erp_bal,
+				"difference":    None,
+				"status":        "no_tally",
+				"match_type":    "unmatched",
+			})
+
+		# ── 7. Sort: worst first ──────────────────────────────────────────────
+		_order = {"diff": 0, "no_erp": 1, "no_tally": 2, "small_diff": 3, "matched": 4}
+		rows.sort(key=lambda r: (
+			_order.get(r["status"], 5),
+			-abs(r.get("difference") or r.get("tally_balance") or r.get("erp_balance") or 0),
+		))
+
+		summary = {
+			"total":      len(rows),
+			"matched":    sum(1 for r in rows if r["status"] == "matched"),
+			"small_diff": sum(1 for r in rows if r["status"] == "small_diff"),
+			"diff":       sum(1 for r in rows if r["status"] == "diff"),
+			"no_erp":     sum(1 for r in rows if r["status"] == "no_erp"),
+			"no_tally":   sum(1 for r in rows if r["status"] == "no_tally"),
+		}
+
+		return {
+			"rows":    rows,
+			"summary": summary,
+			"period":  {
+				"from_date": str(period.from_date) if period.from_date else "",
+				"to_date":   str(period.to_date)   if period.to_date   else "",
+				"company":   company,
+			},
+		}
+
+	def _parse_tally_trial_balance(self):
+		"""
+		Read the uploaded Trial Balance XML and return
+		{ledger_name: signed_dr_balance}  — positive = Dr, negative = Cr.
+
+		Handles multiple Tally export encodings (UTF-16, UTF-8-BOM, UTF-8).
+		Handles CLOSINGBALANCE formats:
+		  "45000.00 Dr"  →  +45000.00
+		  "45000.00 Cr"  →  -45000.00
+		  "-45000.00"    →  -45000.00  (older Tally: negative = Cr)
+		"""
+		import zipfile as _zf
+
+		file_doc  = frappe.get_doc("File", {"file_url": self.tally_trial_balance})
+		file_path = file_doc.get_full_path()
+
+		# Read raw bytes → try encodings
+		if _zf.is_zipfile(file_path):
+			with _zf.ZipFile(file_path) as zf:
+				raw = zf.read(zf.namelist()[0])
+		else:
+			with open(file_path, "rb") as fh:
+				raw = fh.read()
+
+		content = None
+		for enc in ("utf-16", "utf-8-sig", "utf-8"):
+			try:
+				content = raw.decode(enc)
+				break
+			except (UnicodeDecodeError, UnicodeError):
+				continue
+		if content is None:
+			frappe.throw(_("Could not decode the Trial Balance file. Use UTF-16 or UTF-8 export from TallyPrime."))
+
+		soup = bs(content, "xml")
+		result = {}
+
+		for ledger in soup.find_all("LEDGER"):
+			# NAME can be an attribute or a child tag
+			name = ledger.get("NAME") or ""
+			if not name and ledger.find("NAME"):
+				name = ledger.find("NAME").get_text(strip=True)
+			name = name.strip()
+			if not name:
+				continue
+
+			cb = ledger.find("CLOSINGBALANCE")
+			if not cb:
+				continue
+			bal = self._parse_tally_balance_str(cb.get_text(strip=True))
+			if bal is not None and abs(bal) > 0.001:
+				# Keep last occurrence (some XMLs repeat the same ledger)
+				result[name] = round(bal, 2)
+
+		return result
+
+	@staticmethod
+	def _parse_tally_balance_str(s):
+		"""
+		Parse a Tally CLOSINGBALANCE string to a signed float.
+		Returns None on parse failure.
+		"""
+		if not s:
+			return 0.0
+		s = s.strip()
+		is_cr = False
+		if s.upper().endswith(" CR"):
+			is_cr = True
+			s = s[:-3].strip()
+		elif s.upper().endswith(" DR"):
+			s = s[:-3].strip()
+		elif s.upper().endswith("CR"):
+			is_cr = True
+			s = s[:-2].strip()
+		elif s.upper().endswith("DR"):
+			s = s[:-2].strip()
+		s = s.replace(",", "")
+		try:
+			val = float(s)
+		except ValueError:
+			return None
+		# In Tally, Cr on an asset/income account means money owed/earned
+		# Convention: positive = Dr, negative = Cr
+		return -abs(val) if is_cr else val
+
+	@staticmethod
+	def _reconcile_status(tally_bal, erp_bal, diff):
+		if erp_bal is None:
+			return "no_erp"
+		if abs(diff) < 0.01:
+			return "matched"
+		# Small diff: within 1 % of the larger of the two amounts
+		scale = max(abs(tally_bal or 0), abs(erp_bal or 0), 1)
+		if abs(diff) / scale < 0.01:
+			return "small_diff"
+		return "diff"
+
 	def log(self, data=None):
 		if isinstance(data, frappe.model.document.Document):
 			if sys.exc_info()[1].__class__ != frappe.DuplicateEntryError:

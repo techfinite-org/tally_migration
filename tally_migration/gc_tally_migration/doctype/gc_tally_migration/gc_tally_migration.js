@@ -45,6 +45,7 @@ frappe.ui.form.on("GC Tally Migration", {
 
     refresh: function (frm) {
         frm.trigger("show_logs_preview");
+        frm.trigger("setup_reconcile_button");
         erpnext.tally_migration.failed_import_log = JSON.parse(frm.doc.failed_import_log);
         erpnext.tally_migration.fixed_errors_log = JSON.parse(frm.doc.fixed_errors_log);
 
@@ -195,6 +196,203 @@ frappe.ui.form.on("GC Tally Migration", {
             frm.trigger("show_errored_import_log");
             frm.trigger("show_fixed_errors_log");
         }
+    },
+
+    // ── Reconciliation ───────────────────────────────────────────────────────
+
+    setup_reconcile_button(frm) {
+        /* Show "Reconcile" button whenever daybook is imported. */
+        if (!frm.doc.is_day_book_data_imported) return;
+
+        frm.add_custom_button(__("Reconcile"), () => {
+            if (!frm.doc.tally_trial_balance) {
+                frappe.msgprint({
+                    title: __("No Trial Balance File"),
+                    message: __("Upload a Tally Trial Balance XML first. "
+                        + "In TallyPrime: Gateway of Tally → Display More Reports → "
+                        + "Trial Balance → Export → XML (UTF-16)."),
+                    indicator: "orange",
+                });
+                return;
+            }
+            frm.disable_save();
+            frm.page.set_indicator(__("Reconciling…"), "orange");
+            frappe.call({
+                doc: frm.doc,
+                method: "run_reconciliation",
+                freeze: true,
+                freeze_message: __("Comparing Tally and ERPNext balances…"),
+                callback(r) {
+                    frm.enable_save();
+                    frm.page.clear_indicator();
+                    if (r.message) {
+                        frm.events.render_reconciliation(frm, r.message);
+                    }
+                },
+            });
+        }, __("Reconciliation"));
+    },
+
+    render_reconciliation(frm, result) {
+        const { rows, summary, period } = result;
+
+        // ── Helpers ──────────────────────────────────────────────────────────
+        const badge = (status) => {
+            const map = {
+                matched:    ["green",  "✅ Matched"],
+                small_diff: ["yellow", "⚠ Small diff"],
+                diff:       ["red",    "❌ Difference"],
+                no_erp:     ["orange", "? Not in ERP"],
+                no_tally:   ["blue",   "ℹ Not in Tally"],
+            };
+            const [color, label] = map[status] || ["gray", status];
+            return `<span class="indicator-pill ${color}" style="font-size:11px">${label}</span>`;
+        };
+
+        const fmt = (val) => {
+            if (val === null || val === undefined) return "—";
+            const n = parseFloat(val);
+            const sign  = n < 0 ? "Cr " : "Dr ";
+            const color = n < 0 ? "var(--red-500)" : "var(--green-600)";
+            return `<span style="color:${color};font-variant-numeric:tabular-nums">
+                ${sign}${Math.abs(n).toLocaleString("en-IN",
+                    {minimumFractionDigits:2, maximumFractionDigits:2})}
+            </span>`;
+        };
+
+        const fmtDiff = (val) => {
+            if (val === null || val === undefined) return "—";
+            const n = parseFloat(val);
+            if (Math.abs(n) < 0.01)
+                return `<span style="color:var(--green-600)">0.00</span>`;
+            const color = Math.abs(n) > 1000 ? "var(--red-500)" : "var(--yellow-500)";
+            return `<span style="color:${color};font-weight:600">
+                ${n > 0 ? "+" : ""}${n.toLocaleString("en-IN",
+                    {minimumFractionDigits:2, maximumFractionDigits:2})}
+            </span>`;
+        };
+
+        // ── Summary cards ─────────────────────────────────────────────────────
+        const summaryHtml = `
+        <div style="display:flex;gap:12px;flex-wrap:wrap;margin-bottom:16px">
+            ${[
+                ["Matched",      summary.matched,    "green"],
+                ["Small Diff",   summary.small_diff, "yellow"],
+                ["Difference",   summary.diff,       "red"],
+                ["Not in ERP",   summary.no_erp,     "orange"],
+                ["Not in Tally", summary.no_tally,   "blue"],
+            ].map(([label, count, color]) => `
+            <div style="background:var(--bg-color);border:1px solid var(--border-color);
+                        border-radius:6px;padding:10px 18px;text-align:center;min-width:100px">
+                <div style="font-size:22px;font-weight:700;color:var(--${color}-500)">${count}</div>
+                <div style="font-size:11px;color:var(--text-muted)">${label}</div>
+            </div>`).join("")}
+        </div>
+        <div style="font-size:11px;color:var(--text-muted);margin-bottom:12px">
+            ERPNext GL period: <b>${period.from_date}</b> → <b>${period.to_date}</b>
+            &nbsp;|&nbsp; Company: <b>${period.company}</b>
+        </div>`;
+
+        // ── Filter toolbar ────────────────────────────────────────────────────
+        const filterBarHtml = `
+        <div style="display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap;align-items:center">
+            <button class="btn btn-xs btn-default recon-filter active" data-filter="all">
+                All (${summary.total})</button>
+            <button class="btn btn-xs btn-danger recon-filter" data-filter="diff">
+                Differences (${summary.diff})</button>
+            <button class="btn btn-xs btn-warning recon-filter" data-filter="no_erp">
+                Not in ERP (${summary.no_erp})</button>
+            <button class="btn btn-xs btn-info recon-filter" data-filter="no_tally">
+                Not in Tally (${summary.no_tally})</button>
+            <button class="btn btn-xs btn-success recon-filter" data-filter="matched">
+                Matched (${summary.matched})</button>
+            <button class="btn btn-xs btn-default" id="recon-export-csv" style="margin-left:auto">
+                ⬇ Export CSV</button>
+        </div>`;
+
+        // ── Table rows ────────────────────────────────────────────────────────
+        const tableRows = rows.map(r => {
+            const erpLink = r.erp_account
+                ? `<a href="/app/general-ledger?account=${encodeURIComponent(r.erp_account)}&company=${encodeURIComponent(period.company)}"
+                      target="_blank" style="font-size:12px">${r.erp_account}</a>`
+                : `<span style="color:var(--text-muted)">—</span>`;
+            return `<tr data-status="${r.status}">
+                <td style="font-size:12px">${r.tally_name ||
+                    '<span style="color:var(--text-muted)">—</span>'}</td>
+                <td style="text-align:right">${fmt(r.tally_balance)}</td>
+                <td>${erpLink}</td>
+                <td style="text-align:right">${fmt(r.erp_balance)}</td>
+                <td style="text-align:right">${fmtDiff(r.difference)}</td>
+                <td>${badge(r.status)}</td>
+            </tr>`;
+        }).join("");
+
+        const tableHtml = `
+        <table class="table table-bordered table-condensed" id="recon-table"
+               style="font-size:12px;margin-bottom:0">
+            <thead style="background:var(--subtle-fg)">
+                <tr>
+                    <th style="width:26%">Tally Account</th>
+                    <th style="width:13%;text-align:right">Tally Balance</th>
+                    <th style="width:26%">ERPNext Account</th>
+                    <th style="width:13%;text-align:right">ERP Balance</th>
+                    <th style="width:11%;text-align:right">Difference</th>
+                    <th style="width:11%">Status</th>
+                </tr>
+            </thead>
+            <tbody>${tableRows}</tbody>
+        </table>`;
+
+        // ── Render into the HTML field ────────────────────────────────────────
+        const wrapper = frm.get_field("reconciliation_preview").$wrapper;
+        wrapper.html(`
+        <div style="padding:8px 0">
+            ${summaryHtml}
+            ${filterBarHtml}
+            <div style="overflow-x:auto;max-height:600px;overflow-y:auto;
+                        border:1px solid var(--border-color);border-radius:4px">
+                ${tableHtml}
+            </div>
+        </div>`);
+
+        // ── Filter button click handlers ──────────────────────────────────────
+        wrapper.find(".recon-filter").on("click", function() {
+            wrapper.find(".recon-filter").removeClass("active");
+            $(this).addClass("active");
+            const filter = $(this).data("filter");
+            wrapper.find("#recon-table tbody tr").each(function() {
+                const status = $(this).data("status");
+                $(this).toggle(filter === "all" || status === filter);
+            });
+        });
+
+        // ── CSV export ────────────────────────────────────────────────────────
+        wrapper.find("#recon-export-csv").on("click", () => {
+            const csvRows = [
+                ["Tally Account","Tally Balance","ERP Account","ERP Balance","Difference","Status"],
+                ...rows.map(r => [
+                    r.tally_name || "",
+                    r.tally_balance ?? "",
+                    r.erp_account  || "",
+                    r.erp_balance  ?? "",
+                    r.difference   ?? "",
+                    r.status,
+                ])
+            ];
+            const csv  = csvRows
+                .map(row => row.map(v => `"${String(v).replace(/"/g,'""')}"`).join(","))
+                .join("\n");
+            const blob = new Blob([csv], { type: "text/csv" });
+            const url  = URL.createObjectURL(blob);
+            const a    = document.createElement("a");
+            a.href = url; a.download =
+                `tally_reconciliation_${frappe.datetime.get_today()}.csv`;
+            a.click(); URL.revokeObjectURL(url);
+        });
+
+        // Scroll to result
+        frm.get_field("reconciliation_preview").$wrapper[0]
+            .scrollIntoView({ behavior: "smooth" });
     },
 
     show_patch_report(frm, report) {

@@ -48,7 +48,10 @@
   "failed_import_log",
   "fixed_errors_log",
   "failed_import_preview",
-  "fixed_error_log_preview"
+  "fixed_error_log_preview",
+  "reconciliation_section",
+  "tally_trial_balance",
+  "reconciliation_preview"
  ],
  "fields": [
   {
@@ -305,6 +308,23 @@
    "fieldname": "fixed_error_log_preview",
    "fieldtype": "HTML",
    "label": "Fixed Error Log"
+  },
+  {
+   "depends_on": "eval:doc.is_day_book_data_imported==1",
+   "fieldname": "reconciliation_section",
+   "fieldtype": "Section Break",
+   "label": "Reconciliation"
+  },
+  {
+   "description": "Export Trial Balance from TallyPrime: Gateway of Tally → Display More Reports → Trial Balance → Export (XML, UTF-16). Period must match your migration FY.",
+   "fieldname": "tally_trial_balance",
+   "fieldtype": "Attach",
+   "label": "Tally Trial Balance (XML)"
+  },
+  {
+   "fieldname": "reconciliation_preview",
+   "fieldtype": "HTML",
+   "label": "Reconciliation Result"
   }
  ],
  "grid_page_length": 50,
