@@ -31,6 +31,33 @@ PRIMARY_ACCOUNT = "Primary"
 VOUCHER_CHUNK_SIZE = 500
 
 
+def _categorise_error(exc: str) -> str:
+	"""Return a short slug describing why a voucher failed to import.
+
+	Used by the ``log()`` method to annotate every entry in ``failed_import_log``
+	so the post-import triage snippet can bucket failures instantly.
+	"""
+	if "Could not find Customer" in exc:
+		return "missing_customer"
+	if "Could not find Supplier" in exc:
+		return "missing_supplier"
+	if "Could not find Account" in exc:
+		return "missing_account"
+	if "is a Group Account" in exc or "Group Account" in exc:
+		return "group_account"
+	if "Grand Total" in exc:
+		return "negative_total"
+	if "Stock In Hand" in exc or "Stock Received But Not Billed" in exc:
+		return "stock_journal"
+	if "exchange_rate" in exc.lower():
+		return "exchange_rate"
+	if "DuplicateEntryError" in exc:
+		return "duplicate"
+	if "ISDEEMEDPOSITIVE" in exc:
+		return "party_side_inversion"
+	return "other"
+
+
 
 @frappe.whitelist()
 def new_doc(document):
@@ -546,7 +573,21 @@ class GCTallyMigration(Document):
 						account["account"] = party_account
 						account["party"] = entry.LEDGERNAME.string.strip()
 				amount = Decimal(entry.AMOUNT.string.strip())
-				if amount > 0:
+				# FIX 5 (G3 — ISDEEMEDPOSITIVE): In Tally Journal vouchers the AMOUNT
+				# sign alone is unreliable for party ledger entries because Tally uses
+				# a different sign convention for Journal vs Purchase/Payment types.
+				# ISDEEMEDPOSITIVE on the entry is the authoritative side indicator:
+				#   "Yes" = this entry is a DEBIT  (asset / expense side)
+				#   "No"  = this entry is a CREDIT (liability / income side)
+				# Fall back to AMOUNT-sign when the tag is absent (Payment/Receipt/Sales
+				# vouchers that don't carry ISDEEMEDPOSITIVE per entry).
+				deemed = entry.ISDEEMEDPOSITIVE
+				if deemed and deemed.string and deemed.string.strip() in ("Yes", "No"):
+					if deemed.string.strip() == "Yes":
+						account["debit_in_account_currency"] = str(abs(amount))
+					else:
+						account["credit_in_account_currency"] = str(abs(amount))
+				elif amount > 0:
 					account["credit_in_account_currency"] = str(abs(amount))
 				else:
 					account["debit_in_account_currency"] = str(abs(amount))
@@ -979,7 +1020,12 @@ class GCTallyMigration(Document):
 			if sys.exc_info()[1].__class__ != frappe.DuplicateEntryError:
 				failed_import_log = json.loads(self.failed_import_log)
 				doc = data.as_dict()
-				failed_import_log.append({"doc": doc, "exc": traceback.format_exc()})
+				exc_text = traceback.format_exc()
+				failed_import_log.append({
+					"doc": doc,
+					"exc": exc_text,
+					"category": _categorise_error(exc_text),  # structured triage field
+				})
 				self.failed_import_log = json.dumps(failed_import_log, separators=(",", ":"))
 				self.save(ignore_version=True)
 				frappe.db.commit() # nosemgrep
