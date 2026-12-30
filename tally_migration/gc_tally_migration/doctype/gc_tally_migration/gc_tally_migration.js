@@ -93,12 +93,19 @@ frappe.ui.form.on("GC Tally Migration", {
 
     add_button: function (frm, label, method) {
         frm.add_custom_button(label, () => {
+            // Disable button immediately to prevent double-click creating two RQ jobs.
+            // frm.reload_doc() must NOT be called here — it fires before the worker sets
+            // the status flag, so the button reappears and the second click enqueues a
+            // second job whose doc.modified races with the first, causing a
+            // "Document has been modified" error on Job 1.
+            // The realtime tally_migration_progress_update handler already reloads on finish.
+            frm.disable_save();
+            frm.page.set_indicator(__("Processing..."), "orange");
             frm.call({
                 doc: frm.doc,
                 method: method,
                 freeze: true,
             });
-            frm.reload_doc();
         });
     },
 
