@@ -67,7 +67,26 @@ frappe.ui.form.on("GC Tally Migration", {
 
         if (frm.doc.day_book_data && !frm.doc.is_day_book_data_imported) {
             if (frm.doc.is_day_book_data_processed) {
+                // Run Patches button — always show before import so users run validation first
                 if (frm.doc.status != "Importing Day Book Data") {
+                    frm.add_custom_button(__("Run Patches & Validate"), () => {
+                        frm.disable_save();
+                        frm.page.set_indicator(__("Running patches…"), "orange");
+                        frappe.call({
+                            doc: frm.doc,
+                            method: "run_pre_import_patches",
+                            freeze: true,
+                            freeze_message: __("Analysing vouchers and applying patches…"),
+                            callback(r) {
+                                frm.enable_save();
+                                frm.page.clear_indicator();
+                                if (r.message) {
+                                    frm.events.show_patch_report(frm, r.message);
+                                }
+                            },
+                        });
+                    }, __("Patches"));
+
                     frm.events.add_button(frm, __("Import Day Book Data"), "import_day_book_data");
                 }
             } else {
@@ -178,10 +197,68 @@ frappe.ui.form.on("GC Tally Migration", {
         }
     },
 
+    show_patch_report(frm, report) {
+        /* Render the pre-import patch report as a modal dialog. */
+        const { patched, settings_fixed, blocking, warnings } = report;
+
+        let html = `<div style="font-family:var(--font-stack);font-size:13px;line-height:1.6">`;
+
+        // ── Patches applied ──────────────────────────────────────────────────
+        html += `<h5 style="margin-top:0;color:var(--text-color)">✅ Patches Applied</h5>`;
+        if (patched.vouchers_modified > 0) {
+            html += `<p style="margin:4px 0 8px">
+                <b>${patched.vouchers_modified}</b> voucher(s) modified,
+                <b>${patched.lines_modified}</b> line(s) patched in the JSON file.
+            </p>`;
+        } else {
+            html += `<p style="margin:4px 0 8px;color:var(--text-muted)">No patches needed — JSON was already clean.</p>`;
+        }
+
+        // ── Settings fixed ───────────────────────────────────────────────────
+        if (settings_fixed && settings_fixed.length) {
+            html += `<h5 style="color:var(--text-color)">⚙️ Settings Fixed</h5><ul style="margin:0 0 8px;padding-left:18px">`;
+            settings_fixed.forEach(s => { html += `<li>${frappe.utils.escape_html(s)}</li>`; });
+            html += `</ul>`;
+        }
+
+        // ── Blocking issues ──────────────────────────────────────────────────
+        if (blocking && blocking.length) {
+            html += `<h5 style="color:var(--red-500)">🚫 Must Fix Before Import (${blocking.length})</h5>
+                <ul style="margin:0 0 8px;padding-left:18px;color:var(--red-500)">`;
+            blocking.forEach(b => { html += `<li>${frappe.utils.escape_html(b)}</li>`; });
+            html += `</ul><p style="color:var(--red-500);font-weight:600">
+                Fix all blocking issues, then click <em>Run Patches &amp; Validate</em> again
+                before clicking <em>Import Day Book Data</em>.
+            </p>`;
+        } else {
+            html += `<p style="margin:4px 0 8px;color:var(--green-500);font-weight:600">
+                ✅ No blocking issues — safe to click <em>Import Day Book Data</em>.
+            </p>`;
+        }
+
+        // ── Warnings ─────────────────────────────────────────────────────────
+        if (warnings && warnings.length) {
+            html += `<h5 style="color:var(--yellow-500)">⚠️ Warnings (${warnings.length})</h5>
+                <ul style="margin:0 0 8px;padding-left:18px;color:var(--yellow-500)">`;
+            warnings.forEach(w => { html += `<li>${frappe.utils.escape_html(w)}</li>`; });
+            html += `</ul>`;
+        }
+
+        html += `</div>`;
+
+        const indicator = blocking && blocking.length ? "red" : "green";
+        const title     = blocking && blocking.length
+            ? __("Patches Applied — Blocking Issues Found")
+            : __("Patches Applied — Ready to Import");
+
+        frappe.msgprint({ title, message: html, indicator, wide: true });
+    },
+
     show_errored_import_log(frm) {
         let import_log = erpnext.tally_migration.failed_import_log;
-        let logs = import_log.slice(0, 20);
-        let hidden_logs = import_log.slice(20);
+        // Show all entries — original code only showed first 20 with no expand
+        let logs = import_log;
+        let hidden_logs = [];
 
         frm.events.render_html_table(frm, logs, hidden_logs, "failed_import_preview");
     },

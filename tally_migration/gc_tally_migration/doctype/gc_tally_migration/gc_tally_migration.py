@@ -1015,6 +1015,252 @@ class GCTallyMigration(Document):
 		self.set_status("Importing Day Book Data")
 		frappe.enqueue_doc(self.doctype, self.name, "_import_day_book_data", queue="long", timeout=3600)
 
+	@frappe.whitelist()
+	def run_pre_import_patches(self):
+		"""
+		Run all known patches on the vouchers JSON and validate readiness for import.
+
+		Generic patches applied automatically:
+		  1. Party ledger lines used directly as accounts → mapped to Debtors/Creditors + party fields
+		  2. Case-insensitive account name mismatch → corrected to the actual DB name
+		  3. Accounts that resolve to a group account → flagged for manual fix
+		  4. Imbalanced JEs where diff/2 matches a single non-party credit line → auto-swapped to debit
+		  5. Accounts with account_type=Payable/Receivable but no party → warned
+
+		Validation checks:
+		  - India Compliance settings (HSN validation, mandatory supplier invoice no, Redis cache flush)
+		  - Company Address with GSTIN present
+		  - All remaining missing accounts / group accounts → reported as blocking
+		  - All missing customers / suppliers → reported as blocking
+		  - Any still-imbalanced JEs → reported as warnings
+
+		Returns a report dict: {patched, settings_fixed, blocking, warnings}
+		Saves the patched vouchers file when any voucher was modified.
+		"""
+		if not self.vouchers:
+			frappe.throw(_("Process Day Book Data first to generate the vouchers file."))
+
+		company  = self.erpnext_company
+		abbr     = frappe.db.get_value("Company", company, "abbr") or ""
+		abbr_pat = re.compile(r"\s*-\s*" + re.escape(abbr) + r"$")
+
+		report = {
+			"patched":       {"vouchers_modified": 0, "lines_modified": 0},
+			"settings_fixed": [],
+			"blocking":      [],
+			"warnings":      [],
+		}
+
+		# ── 1. India Compliance settings ────────────────────────────────────────
+		if frappe.db.exists("DocType", "GST Settings"):
+			gst = frappe.db.get_singles_dict("GST Settings")
+			if gst.get("validate_hsn_code"):
+				frappe.db.set_single_value("GST Settings", "validate_hsn_code", 0)
+				report["settings_fixed"].append("Disabled GST HSN/SAC code validation")
+			if gst.get("require_supplier_invoice_no"):
+				frappe.db.set_single_value("GST Settings", "require_supplier_invoice_no", 0)
+				report["settings_fixed"].append("Disabled mandatory Supplier Invoice No")
+		if report["settings_fixed"]:
+			frappe.clear_cache()
+			report["settings_fixed"].append("Flushed Redis cache")
+
+		# ── 2. Company Address with GSTIN ────────────────────────────────────────
+		has_address = frappe.db.sql("""
+			SELECT dl.parent FROM `tabDynamic Link` dl
+			JOIN `tabAddress` a ON a.name = dl.parent
+			WHERE dl.link_doctype = 'Company'
+			  AND dl.link_name   = %s
+			  AND a.gstin IS NOT NULL
+			  AND a.gstin != ''
+			LIMIT 1
+		""", company)
+		if not has_address:
+			report["blocking"].append(
+				f"Company Address with GSTIN not found for '{company}'. "
+				"Create an address linked to the company with the GSTIN filled in "
+				"(Accounting → Company → Address & Contacts → New Address)."
+			)
+
+		# ── 3. Build account / party lookup tables ───────────────────────────────
+		# accounts_by_name: exact name → {is_group, account_type}
+		accounts_by_name = {}
+		# accounts_lower: lowercase name → exact name  (for case-insensitive resolution)
+		accounts_lower   = {}
+		for r in frappe.get_all(
+			"Account",
+			filters={"company": company},
+			fields=["name", "is_group", "account_type"],
+		):
+			accounts_by_name[r.name] = r
+			accounts_lower[r.name.lower()] = r.name
+
+		all_customers = set(frappe.get_all("Customer", pluck="name"))
+		all_suppliers = set(frappe.get_all("Supplier", pluck="name"))
+
+		debtors_acct   = encode_company_abbr(self.tally_debtors_account,   company)
+		creditors_acct = encode_company_abbr(self.tally_creditors_account, company)
+
+		# ── 4. Walk every voucher ────────────────────────────────────────────────
+		vouchers_file = frappe.get_doc("File", {"file_url": self.vouchers})
+		vouchers      = json.loads(vouchers_file.get_content())
+
+		# Accumulators for the report
+		missing_accounts  = {}   # account_name → count
+		group_accounts    = {}   # account_name → count
+		missing_customers = {}   # name → count
+		missing_suppliers = {}   # name → count
+		imbalanced_jes    = []   # {voucher_no, date, diff}
+		payable_no_party  = set()
+		modified_count    = 0
+		line_mod_count    = 0
+
+		for v in vouchers:
+			v_changed = False
+
+			for acc in v.get("accounts", []):
+				account = acc.get("account") or ""
+				if not account:
+					continue
+
+				# ── Exact match ────────────────────────────────────────────────
+				if account in accounts_by_name:
+					info = accounts_by_name[account]
+					if info.is_group:
+						group_accounts[account] = group_accounts.get(account, 0) + 1
+					if info.account_type in ("Payable", "Receivable") and not acc.get("party"):
+						payable_no_party.add(account)
+					continue  # no patch needed
+
+				# ── Account not in ERPNext — try to resolve ────────────────────
+				raw_name = abbr_pat.sub("", account).strip()   # strip " - ABR"
+
+				# A: Party ledger accidentally kept as an account name
+				if raw_name in all_customers:
+					acc["account"]    = debtors_acct
+					acc["party_type"] = "Customer"
+					acc["party"]      = raw_name
+					v_changed  = True
+					line_mod_count += 1
+					continue
+				if raw_name in all_suppliers:
+					acc["account"]    = creditors_acct
+					acc["party_type"] = "Supplier"
+					acc["party"]      = raw_name
+					v_changed  = True
+					line_mod_count += 1
+					continue
+
+				# B: Case-insensitive match against existing accounts
+				matched_name = accounts_lower.get(account.lower())
+				if matched_name:
+					matched_info = accounts_by_name[matched_name]
+					if matched_info.is_group:
+						# The case-insensitive hit is a group — that's the group-account bug
+						group_accounts[account] = group_accounts.get(account, 0) + 1
+					else:
+						# Harmless case difference — fix it in the JSON
+						acc["account"] = matched_name
+						v_changed  = True
+						line_mod_count += 1
+					continue
+
+				# C: Still unresolved → flag as missing
+				missing_accounts[account] = missing_accounts.get(account, 0) + 1
+
+			# ── Check party references ─────────────────────────────────────────
+			for acc in v.get("accounts", []):
+				pt    = acc.get("party_type", "")
+				party = acc.get("party", "")
+				if not party:
+					continue
+				if pt == "Customer" and party not in all_customers:
+					missing_customers[party] = missing_customers.get(party, 0) + 1
+				elif pt == "Supplier" and party not in all_suppliers:
+					missing_suppliers[party] = missing_suppliers.get(party, 0) + 1
+
+			# ── JE balance check + auto-fix ────────────────────────────────────
+			if v.get("doctype") == "Journal Entry":
+				total_dr = sum(float(a.get("debit_in_account_currency",  0) or 0) for a in v.get("accounts", []))
+				total_cr = sum(float(a.get("credit_in_account_currency", 0) or 0) for a in v.get("accounts", []))
+				diff = round(total_dr - total_cr, 2)
+				if diff != 0:
+					# Auto-fix: CR > DR (diff < 0) and exactly one non-party credit line = diff/2
+					if diff < 0:
+						target = round(abs(diff) / 2, 2)
+						fixed  = False
+						for acc in v.get("accounts", []):
+							if acc.get("party"):
+								continue
+							cr_val = round(float(acc.get("credit_in_account_currency", 0) or 0), 2)
+							if cr_val == target:
+								acc["debit_in_account_currency"]  = acc["credit_in_account_currency"]
+								acc["credit_in_account_currency"] = "0"
+								v_changed      = True
+								line_mod_count += 1
+								fixed = True
+								break
+						if not fixed:
+							imbalanced_jes.append({
+								"vno":  v.get("tally_voucher_no", "?"),
+								"date": v.get("posting_date", "?"),
+								"diff": diff,
+							})
+					else:
+						# DR > CR — can't auto-fix, needs manual inspection
+						imbalanced_jes.append({
+							"vno":  v.get("tally_voucher_no", "?"),
+							"date": v.get("posting_date", "?"),
+							"diff": diff,
+						})
+
+			if v_changed:
+				modified_count += 1
+
+		# ── 5. Save if anything changed ──────────────────────────────────────────
+		if modified_count > 0:
+			with open(vouchers_file.get_full_path(), "w") as fh:
+				json.dump(vouchers, fh)
+
+		report["patched"]["vouchers_modified"] = modified_count
+		report["patched"]["lines_modified"]    = line_mod_count
+
+		# ── 6. Compile blocking issues ───────────────────────────────────────────
+		if missing_accounts:
+			for acct, cnt in sorted(missing_accounts.items(), key=lambda x: -x[1]):
+				report["blocking"].append(
+					f"Missing account: '{acct}' — {cnt} line(s). Create this account in the Chart of Accounts."
+				)
+		if group_accounts:
+			for acct, cnt in sorted(group_accounts.items(), key=lambda x: -x[1]):
+				report["blocking"].append(
+					f"Group account: '{acct}' — {cnt} line(s). Create a leaf (non-group) account under it, "
+					"then re-run patches so the JSON is updated."
+				)
+		if missing_customers:
+			names = ", ".join(sorted(missing_customers.keys()))
+			report["blocking"].append(
+				f"{len(missing_customers)} missing customer(s): {names}"
+			)
+		if missing_suppliers:
+			names = ", ".join(sorted(missing_suppliers.keys()))
+			report["blocking"].append(
+				f"{len(missing_suppliers)} missing supplier(s): {names}"
+			)
+
+		# ── 7. Compile warnings ──────────────────────────────────────────────────
+		for acct in sorted(payable_no_party):
+			report["warnings"].append(
+				f"Account '{acct}' has account_type=Payable/Receivable but some lines have no party — "
+				"those lines will fail on import. Clear the account_type or add party fields."
+			)
+		for item in imbalanced_jes:
+			report["warnings"].append(
+				f"Imbalanced JE #{item['vno']} ({item['date']}): DR−CR = {item['diff']:.2f} — "
+				"could not auto-fix; inspect this voucher manually."
+			)
+
+		return report
+
 	def log(self, data=None):
 		if isinstance(data, frappe.model.document.Document):
 			if sys.exc_info()[1].__class__ != frappe.DuplicateEntryError:
